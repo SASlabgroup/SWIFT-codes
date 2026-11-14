@@ -1,10 +1,13 @@
 function [SWIFT,sinfo] = L3_highresSWIFT(missiondir,burstdt,sigopt,plotswift)
 
 % Calculates higher res burst-averages using L1 SWIFT product. 
-% K. Zeiden Aug 2025
 % Changelog:
+% K. Zeiden Aug 2025
 % M. LeClair w/ claude, Nov 2026: SBG time stamps put on one continuous clock
 %   (unwrapSBGtime), so an SBG left running between bursts still aligns
+% 2026-11-13 M. LeClair w/ claude: pass sigopt to processSIGburst; burst length from sigopt.burstlength;
+%   sigtoff from the earliest SIG record; NaN salinity falls back to the mission mean; echoz adds the
+%   blanking once; oneSWIFT reset per burst; row-vector burst fields sliced; Nortek .ad2cp exports skipped
 %
 % [SWIFT,sinfo] = L3_highresSWIFT(missiondir,burstdt,sigopt)
 %
@@ -13,6 +16,7 @@ function [SWIFT,sinfo] = L3_highresSWIFT(missiondir,burstdt,sigopt,plotswift)
 % missiondir = 'S:\SanJuanIslands\WaldronIsland_CoastalFronts2022\Main_Jun2022\SWIFTs\L0\SWIFT26_02Jul2022';
 % missiondir = cd;
 % burstdt = floor(8.5*60/10)/(60*60*24); % datenum units (days)
+% sigopt.burstlength = 8.5; % burst length [min] (default 8.5)
 %%
 
 if ispc
@@ -67,21 +71,31 @@ SWIFThr(1).relhumiditystddev = [];
 SWIFThr(1).wavespectra = [];
 SWIFThr(1).sigwaveheight = [];
 
-oneSWIFT = struct();
+if ~isfield(sigopt,'burstlength')
+    sigopt.burstlength = 8.5;
+end
+
+% Fallback salinity for echo correction (as reprocess_SIG)
+Smean = mean([SWIFT.salinity],'omitnan');
+if isnan(Smean)
+    Smean = 25;
+end
 
 %% Loop through burst files and recompute mean + std 
 
 for iburst = 1:length(SWIFT)
 
+    oneSWIFT = struct();
     burstID = SWIFT(iburst).burstID;
     t0 = SWIFT(iburst).time;
-    time = t0:burstdt:(t0+(8.5/(60*24)));
+    time = t0:burstdt:(t0+(sigopt.burstlength/(60*24)));
     for it = 1:length(time)-1
         oneSWIFT(it).time = time(it);
         oneSWIFT(it).burstID = [burstID '_' num2str(it)];
     end
 
     sigfile = dir([missiondir slash '*' slash 'Raw' slash '*' slash '*SIG*' burstID '*.mat']);
+    sigfile = sigfile(~contains({sigfile.name},'.ad2cp')); % skip Nortek exports
     acsfile = dir([missiondir slash '*' slash 'Raw' slash '*' slash '*ACS*' burstID '*.mat']);
     pb2file = dir([missiondir slash '*' slash 'Raw' slash '*' slash '*PB2*' burstID '*.mat']);
     sbgfile = dir([missiondir slash '*' slash 'Raw' slash '*' slash '*SBG*' burstID '*.mat']);
@@ -118,7 +132,11 @@ for iburst = 1:length(SWIFT)
     end
 
     % Adjust time vectors
-    sigtoff = sig.burst.time(1)-t0;
+    % Align earliest record start to t0 (avg can start before burst)
+    sigtoff = min([sig.burst.time(1) sig.avg.time(1)])-t0;
+    if isfield(sig,'echo') && ~isempty(sig.echo)
+        sigtoff = min(sigtoff,sig.echo.time(1)-t0);
+    end
     sig.burst.time = sig.burst.time - sigtoff;
     sig.avg.time = sig.avg.time - sigtoff;
     if isfield(sig,'echo') && ~isempty(sig.echo)
@@ -135,6 +153,8 @@ for iburst = 1:length(SWIFT)
 
             if isscalar(sig.burst.(burstfields{ivar}))
                 sighr.burst.(burstfields{ivar}) = sig.burst.(burstfields{ivar});
+            elseif any(size(sig.burst.(burstfields{ivar})) == 1)
+                sighr.burst.(burstfields{ivar}) = sig.burst.(burstfields{ivar})(burstint);
             elseif ismatrix(sig.burst.(burstfields{ivar}))
                 sighr.burst.(burstfields{ivar}) = sig.burst.(burstfields{ivar})(burstint,:);
             elseif ndims(sig.burst.(burstfields{ivar})) == 3
@@ -147,7 +167,7 @@ for iburst = 1:length(SWIFT)
 
          % Determine whether single or 5-beam data
         if ismatrix(sighr.burst.VelocityData)
-            [HRprofile,~] = processSIGburst(sighr.burst,opt);
+            [HRprofile,~] = processSIGburst(sighr.burst,sigopt);
         elseif ndims(sighr.burst.VelocityData) == 3
             [HRprofile,~] = processSIGburst_5B(sighr.burst);
         end
@@ -208,9 +228,12 @@ for iburst = 1:length(SWIFT)
             end
         end
         S = SWIFT(iburst).salinity;
+        if isnan(S)
+            S = Smean;
+        end
         [echogram,~] = processSIGecho(sighr.echo,S,sigopt);
         oneSWIFT(it).signature.echo = echogram.echoc;
-        oneSWIFT(it).signature.echoz = echogram.r + sig.echo.Blanking + sigopt.xz;
+        oneSWIFT(it).signature.echoz = echogram.r + sigopt.xz;
         end
 
     end
