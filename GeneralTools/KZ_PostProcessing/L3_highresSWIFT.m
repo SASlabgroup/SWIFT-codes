@@ -10,6 +10,8 @@ function [SWIFT,sinfo] = L3_highresSWIFT(missiondir,burstdt,sigopt,plotswift)
 %   blanking once; oneSWIFT reset per burst; row-vector burst fields sliced; Nortek .ad2cp exports skipped
 % 2026-11-18 M. LeClair w/ claude: per-window altimeter (zero, low-quality and near-field pings dropped,
 %   pings despiked, altngood/altnnear counts); sigopt.minpingfrac NaNs HR/echo in windows missing pings
+% 2026-11-18 M. LeClair w/ claude: window lat/lon from SBG GpsPos when there is no PB2 (solution fixes
+%   only, sigopt.maxposacc, sigopt.minposfixes, per-window npos)
 %
 % [SWIFT,sinfo] = L3_highresSWIFT(missiondir,burstdt,sigopt)
 %
@@ -60,6 +62,7 @@ SWIFThr(1).salinitystddev = [];
 SWIFThr(1).outofwater = [];
 SWIFThr(1).lon = [];
 SWIFThr(1).lat = [];
+SWIFThr(1).npos = [];
 SWIFThr(1).driftspd = [];
 SWIFThr(1).driftdirT = [];
 SWIFThr(1).windspd = [];
@@ -80,6 +83,12 @@ if ~isfield(sigopt,'burstlength')
 end
 if ~isfield(sigopt,'minpingfrac')
     sigopt.minpingfrac = 0;
+end
+if ~isfield(sigopt,'minposfixes')
+    sigopt.minposfixes = 1; % NaN SBG window position if fewer good 5 Hz GPS fixes (count in SWIFT.npos)
+end
+if ~isfield(sigopt,'maxposacc')
+    sigopt.maxposacc = Inf; % drop SBG GPS fixes with horizontal pos_acc above this [m]
 end
 if ~isfield(sigopt,'altmindist')
     sigopt.altmindist = 0; % drop altimeter pings closer than this [m] (counts in signature.altngood/altnnear)
@@ -102,6 +111,7 @@ for iburst = 1:length(SWIFT)
     for it = 1:length(time)-1
         oneSWIFT(it).time = time(it);
         oneSWIFT(it).burstID = [burstID '_' num2str(it)];
+        oneSWIFT(it).npos = NaN; % good SBG GPS fixes in window
     end
 
     sigfile = dir([missiondir slash '*' slash 'Raw' slash '*' slash '*SIG*' burstID '*.mat']);
@@ -488,6 +498,8 @@ for iburst = 1:length(SWIFT)
         % running between bursts has a free-running counter that can wrap
         % mid-burst, and the gyro cross-correlation below assumes SBG and SIG
         % times both start near 0 (unwrapSBGtime explains the counter).
+        % Zero stamps are invalid; unwrapSBGtime leaves them at 0.
+        gpsraw0 = double(sbg.GpsPos.time_stamp(:)') == 0; % invalid GPS stamps (used to drop fixes below)
         sbg = unwrapSBGtime(sbg,true);
 
         % Fill outliers in timestamps
@@ -534,12 +546,39 @@ for iburst = 1:length(SWIFT)
         z = z(60*sbgfs:end);
         sbgtime = (sbgtime(60*sbgfs:end) + sbgtoff)./(24*60*60) + sig.burst.time(1);
     
+        % GPS position (as reprocess_SBG), drop zeros (no fix), fixes without a solution and fixes
+        % with a horizontal accuracy worse than sigopt.maxposacc
+        lat = sbg.GpsPos.lat(:)';
+        lon = sbg.GpsPos.long(:)';
+        ltime = sbg.GpsPos.time_stamp(:)'*10^(-6);
+        gstat = double(sbg.GpsPos.gps_pos_status(:)');
+        gacc = hypot(double(sbg.GpsPos.pos_acc_lat(:)'),double(sbg.GpsPos.pos_acc_long(:)'));
+        imin = min([length(lon) length(lat) length(ltime) length(gstat) length(gacc) length(gpsraw0)]);
+        lat = lat(1:imin); lon = lon(1:imin); ltime = ltime(1:imin); gstat = gstat(1:imin); gacc = gacc(1:imin);
+        g0 = gpsraw0(1:imin);
+        [~,iu] = unique(ltime);lon = lon(iu);lat = lat(iu);ltime = ltime(iu);gstat = gstat(iu);gacc = gacc(iu);g0 = g0(iu);
+        igood = ~isnan(lat) & ~isnan(lon) & ~g0 & lat ~= 0 & lon ~= 0 ...
+            & isSolutionFix(gstat) & gacc <= sigopt.maxposacc;
+        lat = filloutliers(lat(igood),'linear');
+        lon = filloutliers(lon(igood),'linear');
+        ltime = (ltime(igood) + sbgtoff)./(24*60*60) + sig.burst.time(1);
+
         % Loop through intervals and compute wave spectrum
         nwinE = floor((256*sbgfs)/11);
         df = 1/(nwinE/sbgfs);
         f = 0:df:(sbgfs/2 - df);
         for it = 1:length(time)-1
         
+            % Position, if not from PB2
+            if isnan(oneSWIFT(it).lat)
+                lint = ltime >= time(it) & ltime < time(it+1);
+                oneSWIFT(it).npos = sum(lint);
+                if sum(lint) >= sigopt.minposfixes
+                    oneSWIFT(it).lat = mean(lat(lint),'omitnan');
+                    oneSWIFT(it).lon = mean(lon(lint),'omitnan');
+                end
+            end
+
             sbgint = sbgtime >= time(it) & sbgtime < time(it+1);
             if sum(sbgint) > nwinE*2
         
@@ -798,4 +837,10 @@ print(fh,[L1file.folder slash L1file.name(1:end-6) 'L3_highres'],'-dpng')
 
 end
 
+end
+
+function issol = isSolutionFix(gstat)
+% Return true for SBG GpsPos fixes with a position solution: solution status (bits 0-5) is
+% SOL_COMPUTED (0) and position type (bits 6-11) is SINGLE (2) or better
+issol = mod(gstat,64) == 0 & mod(floor(gstat/64),64) >= 2;
 end
