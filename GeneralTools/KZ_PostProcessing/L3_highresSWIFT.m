@@ -12,6 +12,7 @@ function [SWIFT,sinfo] = L3_highresSWIFT(missiondir,burstdt,sigopt,plotswift)
 %   pings despiked, altngood/altnnear counts); sigopt.minpingfrac NaNs HR/echo in windows missing pings
 % 2026-11-18 M. LeClair w/ claude: window lat/lon from SBG GpsPos when there is no PB2 (solution fixes
 %   only, sigopt.maxposacc, sigopt.minposfixes, per-window npos)
+% 2026-11-20 M. LeClair w/ claude: per-burst windows concatenated once after the burst loop
 %
 % [SWIFT,sinfo] = L3_highresSWIFT(missiondir,burstdt,sigopt)
 %
@@ -101,6 +102,10 @@ if isnan(Smean)
 end
 
 %% Loop through burst files and recompute mean + std 
+
+% each burst's windows are kept here and concatenated once after the loop:
+% appending to SWIFThr at every burst copied the whole array each time
+hrbursts = cell(1,length(SWIFT));
 
 for iburst = 1:length(SWIFT)
 
@@ -615,11 +620,12 @@ for iburst = 1:length(SWIFT)
         end
     end
 
-    %% Concatenate new burst averaged data to SWIFThr structure
-    SWIFThr = [SWIFThr oneSWIFT];
+    %% Keep this burst's averaged data, concatenated to SWIFThr after the loop
+    hrbursts{iburst} = oneSWIFT;
 
 end % End burst
 
+SWIFThr = [SWIFThr hrbursts{:}];
 SWIFThr = SWIFThr(2:end);
 SWIFT = SWIFThr;
 
