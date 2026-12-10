@@ -1,10 +1,18 @@
 function [SWIFT,sinfo] = L3_highresSWIFT(missiondir,burstdt,sigopt,plotswift)
 
 % Calculates higher res burst-averages using L1 SWIFT product. 
-% K. Zeiden Aug 2025
 % Changelog:
+% K. Zeiden Aug 2025
 % M. LeClair w/ claude, Nov 2026: SBG time stamps put on one continuous clock
 %   (unwrapSBGtime), so an SBG left running between bursts still aligns
+% 2026-11-13 M. LeClair w/ claude: pass sigopt to processSIGburst; burst length from sigopt.burstlength;
+%   sigtoff from the earliest SIG record; NaN salinity falls back to the mission mean; echoz adds the
+%   blanking once; oneSWIFT reset per burst; row-vector burst fields sliced; Nortek .ad2cp exports skipped
+% 2026-11-18 M. LeClair w/ claude: per-window altimeter (zero, low-quality and near-field pings dropped,
+%   pings despiked, altngood/altnnear counts); sigopt.minpingfrac NaNs HR/echo in windows missing pings
+% 2026-11-18 M. LeClair w/ claude: window lat/lon from SBG GpsPos when there is no PB2 (solution fixes
+%   only, sigopt.maxposacc, sigopt.minposfixes, per-window npos)
+% 2026-11-20 M. LeClair w/ claude: per-burst windows concatenated once after the burst loop
 %
 % [SWIFT,sinfo] = L3_highresSWIFT(missiondir,burstdt,sigopt)
 %
@@ -13,6 +21,9 @@ function [SWIFT,sinfo] = L3_highresSWIFT(missiondir,burstdt,sigopt,plotswift)
 % missiondir = 'S:\SanJuanIslands\WaldronIsland_CoastalFronts2022\Main_Jun2022\SWIFTs\L0\SWIFT26_02Jul2022';
 % missiondir = cd;
 % burstdt = floor(8.5*60/10)/(60*60*24); % datenum units (days)
+% sigopt.burstlength = 8.5; % burst length [min] (default 8.5)
+% sigopt.altminquality = 8000; % min AltimeterQuality (default none); pings then despiked (movmedian 60, 10 MADs)
+% sigopt.minpingfrac = 0.9; % NaN HR/echo if fewer pings in window (default 0)
 %%
 
 if ispc
@@ -52,6 +63,7 @@ SWIFThr(1).salinitystddev = [];
 SWIFThr(1).outofwater = [];
 SWIFThr(1).lon = [];
 SWIFThr(1).lat = [];
+SWIFThr(1).npos = [];
 SWIFThr(1).driftspd = [];
 SWIFThr(1).driftdirT = [];
 SWIFThr(1).windspd = [];
@@ -67,21 +79,48 @@ SWIFThr(1).relhumiditystddev = [];
 SWIFThr(1).wavespectra = [];
 SWIFThr(1).sigwaveheight = [];
 
-oneSWIFT = struct();
+if ~isfield(sigopt,'burstlength')
+    sigopt.burstlength = 8.5;
+end
+if ~isfield(sigopt,'minpingfrac')
+    sigopt.minpingfrac = 0;
+end
+if ~isfield(sigopt,'minposfixes')
+    sigopt.minposfixes = 1; % NaN SBG window position if fewer good 5 Hz GPS fixes (count in SWIFT.npos)
+end
+if ~isfield(sigopt,'maxposacc')
+    sigopt.maxposacc = Inf; % drop SBG GPS fixes with horizontal pos_acc above this [m]
+end
+if ~isfield(sigopt,'altmindist')
+    sigopt.altmindist = 0; % drop altimeter pings closer than this [m] (counts in signature.altngood/altnnear)
+end
+
+% Fallback salinity for echo correction (as reprocess_SIG)
+Smean = mean([SWIFT.salinity],'omitnan');
+if isnan(Smean)
+    Smean = 25;
+end
 
 %% Loop through burst files and recompute mean + std 
 
+% each burst's windows are kept here and concatenated once after the loop:
+% appending to SWIFThr at every burst copied the whole array each time
+hrbursts = cell(1,length(SWIFT));
+
 for iburst = 1:length(SWIFT)
 
+    oneSWIFT = struct();
     burstID = SWIFT(iburst).burstID;
     t0 = SWIFT(iburst).time;
-    time = t0:burstdt:(t0+(8.5/(60*24)));
+    time = t0:burstdt:(t0+(sigopt.burstlength/(60*24)));
     for it = 1:length(time)-1
         oneSWIFT(it).time = time(it);
         oneSWIFT(it).burstID = [burstID '_' num2str(it)];
+        oneSWIFT(it).npos = NaN; % good SBG GPS fixes in window
     end
 
     sigfile = dir([missiondir slash '*' slash 'Raw' slash '*' slash '*SIG*' burstID '*.mat']);
+    sigfile = sigfile(~contains({sigfile.name},'.ad2cp')); % skip Nortek exports
     acsfile = dir([missiondir slash '*' slash 'Raw' slash '*' slash '*ACS*' burstID '*.mat']);
     pb2file = dir([missiondir slash '*' slash 'Raw' slash '*' slash '*PB2*' burstID '*.mat']);
     sbgfile = dir([missiondir slash '*' slash 'Raw' slash '*' slash '*SBG*' burstID '*.mat']);
@@ -118,11 +157,27 @@ for iburst = 1:length(SWIFT)
     end
 
     % Adjust time vectors
-    sigtoff = sig.burst.time(1)-t0;
+    % Align earliest record start to t0 (avg can start before burst)
+    sigtoff = min([sig.burst.time(1) sig.avg.time(1)])-t0;
+    if isfield(sig,'echo') && ~isempty(sig.echo)
+        sigtoff = min(sigtoff,sig.echo.time(1)-t0);
+    end
     sig.burst.time = sig.burst.time - sigtoff;
     sig.avg.time = sig.avg.time - sigtoff;
     if isfield(sig,'echo') && ~isempty(sig.echo)
         sig.echo.time = sig.echo.time - sigtoff;
+    end
+
+    % Altimeter quality filter, then despike pings over the burst
+    if isfield(sig.avg,'AltimeterDistance')
+        igoodalt = sig.avg.AltimeterDistance > 0; % 0 = no detection
+        if isfield(sigopt,'altminquality')
+            igoodalt = igoodalt & sig.avg.AltimeterQuality >= sigopt.altminquality;
+        end
+        % Near-field pings (< altmindist) are counted, then dropped
+        inearalt = igoodalt & sig.avg.AltimeterDistance < sigopt.altmindist;
+        igoodalt = igoodalt & ~inearalt;
+        igoodalt(igoodalt) = ~isoutlier(sig.avg.AltimeterDistance(igoodalt),'movmedian',60,'ThresholdFactor',10);
     end
 
     % Loop through time intervals, select data and reprocess
@@ -135,6 +190,8 @@ for iburst = 1:length(SWIFT)
 
             if isscalar(sig.burst.(burstfields{ivar}))
                 sighr.burst.(burstfields{ivar}) = sig.burst.(burstfields{ivar});
+            elseif any(size(sig.burst.(burstfields{ivar})) == 1)
+                sighr.burst.(burstfields{ivar}) = sig.burst.(burstfields{ivar})(burstint);
             elseif ismatrix(sig.burst.(burstfields{ivar}))
                 sighr.burst.(burstfields{ivar}) = sig.burst.(burstfields{ivar})(burstint,:);
             elseif ndims(sig.burst.(burstfields{ivar})) == 3
@@ -147,7 +204,7 @@ for iburst = 1:length(SWIFT)
 
          % Determine whether single or 5-beam data
         if ismatrix(sighr.burst.VelocityData)
-            [HRprofile,~] = processSIGburst(sighr.burst,opt);
+            [HRprofile,~] = processSIGburst(sighr.burst,sigopt);
         elseif ndims(sighr.burst.VelocityData) == 3
             [HRprofile,~] = processSIGburst_5B(sighr.burst);
         end
@@ -163,6 +220,16 @@ for iburst = 1:length(SWIFT)
         if isfield(HRprofile,'enu')
             oneSWIFT(it).signature.HRprofile.enu = HRprofile.enu;
             oneSWIFT(it).signature.HRprofile.enuvar = HRprofile.enuvar;
+        end
+
+        % NaN HR if window is missing pings
+        if sum(burstint) < sigopt.minpingfrac*burstdt/median(diff(sig.burst.time))
+            hrfields = fieldnames(oneSWIFT(it).signature.HRprofile);
+            for ivar = 1:length(hrfields)
+                if ~strcmp(hrfields{ivar},'z')
+                    oneSWIFT(it).signature.HRprofile.(hrfields{ivar})(:) = NaN;
+                end
+            end
         end
 
         % BB data
@@ -190,6 +257,13 @@ for iburst = 1:length(SWIFT)
         oneSWIFT(it).signature.profile.z = profile.z;
         oneSWIFT(it).signature.profile.spd_alt = profile.spd_alt;
 
+        % Altimeter
+        if isfield(sighr.avg,'AltimeterDistance')
+            oneSWIFT(it).signature.altimeter = median(sighr.avg.AltimeterDistance(igoodalt(avgint)),'omitnan');
+            oneSWIFT(it).signature.altngood = sum(igoodalt(avgint)); % pings used
+            oneSWIFT(it).signature.altnnear = sum(inearalt(avgint)); % pings < altmindist
+        end
+
         % Echogram data
         if isfield(sig,'echo') && ~isempty(sig.echo)
         ntecho = length(sig.echo.time);
@@ -208,9 +282,15 @@ for iburst = 1:length(SWIFT)
             end
         end
         S = SWIFT(iburst).salinity;
+        if isnan(S)
+            S = Smean;
+        end
         [echogram,~] = processSIGecho(sighr.echo,S,sigopt);
         oneSWIFT(it).signature.echo = echogram.echoc;
-        oneSWIFT(it).signature.echoz = echogram.r + sig.echo.Blanking + sigopt.xz;
+        oneSWIFT(it).signature.echoz = echogram.r + sigopt.xz;
+        if sum(echoint) < sigopt.minpingfrac*burstdt/median(diff(sig.echo.time))
+            oneSWIFT(it).signature.echo(:) = NaN;
+        end
         end
 
     end
@@ -423,6 +503,8 @@ for iburst = 1:length(SWIFT)
         % running between bursts has a free-running counter that can wrap
         % mid-burst, and the gyro cross-correlation below assumes SBG and SIG
         % times both start near 0 (unwrapSBGtime explains the counter).
+        % Zero stamps are invalid; unwrapSBGtime leaves them at 0.
+        gpsraw0 = double(sbg.GpsPos.time_stamp(:)') == 0; % invalid GPS stamps (used to drop fixes below)
         sbg = unwrapSBGtime(sbg,true);
 
         % Fill outliers in timestamps
@@ -469,12 +551,39 @@ for iburst = 1:length(SWIFT)
         z = z(60*sbgfs:end);
         sbgtime = (sbgtime(60*sbgfs:end) + sbgtoff)./(24*60*60) + sig.burst.time(1);
     
+        % GPS position (as reprocess_SBG), drop zeros (no fix), fixes without a solution and fixes
+        % with a horizontal accuracy worse than sigopt.maxposacc
+        lat = sbg.GpsPos.lat(:)';
+        lon = sbg.GpsPos.long(:)';
+        ltime = sbg.GpsPos.time_stamp(:)'*10^(-6);
+        gstat = double(sbg.GpsPos.gps_pos_status(:)');
+        gacc = hypot(double(sbg.GpsPos.pos_acc_lat(:)'),double(sbg.GpsPos.pos_acc_long(:)'));
+        imin = min([length(lon) length(lat) length(ltime) length(gstat) length(gacc) length(gpsraw0)]);
+        lat = lat(1:imin); lon = lon(1:imin); ltime = ltime(1:imin); gstat = gstat(1:imin); gacc = gacc(1:imin);
+        g0 = gpsraw0(1:imin);
+        [~,iu] = unique(ltime);lon = lon(iu);lat = lat(iu);ltime = ltime(iu);gstat = gstat(iu);gacc = gacc(iu);g0 = g0(iu);
+        igood = ~isnan(lat) & ~isnan(lon) & ~g0 & lat ~= 0 & lon ~= 0 ...
+            & isSolutionFix(gstat) & gacc <= sigopt.maxposacc;
+        lat = filloutliers(lat(igood),'linear');
+        lon = filloutliers(lon(igood),'linear');
+        ltime = (ltime(igood) + sbgtoff)./(24*60*60) + sig.burst.time(1);
+
         % Loop through intervals and compute wave spectrum
         nwinE = floor((256*sbgfs)/11);
         df = 1/(nwinE/sbgfs);
         f = 0:df:(sbgfs/2 - df);
         for it = 1:length(time)-1
         
+            % Position, if not from PB2
+            if isnan(oneSWIFT(it).lat)
+                lint = ltime >= time(it) & ltime < time(it+1);
+                oneSWIFT(it).npos = sum(lint);
+                if sum(lint) >= sigopt.minposfixes
+                    oneSWIFT(it).lat = mean(lat(lint),'omitnan');
+                    oneSWIFT(it).lon = mean(lon(lint),'omitnan');
+                end
+            end
+
             sbgint = sbgtime >= time(it) & sbgtime < time(it+1);
             if sum(sbgint) > nwinE*2
         
@@ -511,11 +620,12 @@ for iburst = 1:length(SWIFT)
         end
     end
 
-    %% Concatenate new burst averaged data to SWIFThr structure
-    SWIFThr = [SWIFThr oneSWIFT];
+    %% Keep this burst's averaged data, concatenated to SWIFThr after the loop
+    hrbursts{iburst} = oneSWIFT;
 
 end % End burst
 
+SWIFThr = [SWIFThr hrbursts{:}];
 SWIFThr = SWIFThr(2:end);
 SWIFT = SWIFThr;
 
@@ -733,4 +843,10 @@ print(fh,[L1file.folder slash L1file.name(1:end-6) 'L3_highres'],'-dpng')
 
 end
 
+end
+
+function issol = isSolutionFix(gstat)
+% Return true for SBG GpsPos fixes with a position solution: solution status (bits 0-5) is
+% SOL_COMPUTED (0) and position type (bits 6-11) is SINGLE (2) or better
+issol = mod(gstat,64) == 0 & mod(floor(gstat/64),64) >= 2;
 end
